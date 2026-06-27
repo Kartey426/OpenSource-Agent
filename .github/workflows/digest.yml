@@ -1,0 +1,71 @@
+name: OSS Daily Digest
+
+on:
+  workflow_dispatch:   # manual trigger — run whenever you want a digest
+  # Uncomment below to also run on a schedule.
+  # The job queues and waits until your self-hosted runner comes online.
+  # schedule:
+  #   - cron: '0 9 * * *'   # 09:00 UTC daily
+
+jobs:
+  digest:
+    runs-on: self-hosted   # your laptop runner, not a GitHub cloud runner
+
+    env:
+      OLLAMA_MAX_LOADED_MODELS: "1"   # never keep more than one model in memory
+      OLLAMA_KEEP_ALIVE: "0"          # unload model immediately after the job ends
+      OLLAMA_NUM_PARALLEL: "1"        # single inference at a time
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Start Ollama (if not already running)
+        shell: pwsh
+        run: |
+          $running = Get-Process ollama -ErrorAction SilentlyContinue
+          if (-not $running) {
+            Start-Process ollama -ArgumentList "serve" -WindowStyle Hidden
+            Start-Sleep -Seconds 3
+          }
+
+      - name: Pull model if not already present
+        shell: pwsh
+        run: |
+          $model = (Get-Content config.yaml | Select-String "ollama_model").ToString().Split(":")[1].Trim().Trim('"')
+          $existing = ollama list 2>&1
+          if ($existing -notmatch [regex]::Escape($model)) {
+            ollama pull $model
+          } else {
+            Write-Host "Model $model already present, skipping pull."
+          }
+
+      - name: Run agent
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+        run: python scripts/agent.py
+
+      - name: Commit updated state
+        shell: pwsh
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add seen_issues.json digest.log repo_health_cache.json
+          $changes = git status --porcelain
+          if ($changes) {
+            git commit -m "chore: update dedup store [skip ci]"
+            git push
+          } else {
+            Write-Host "No state changes to commit."
+          }

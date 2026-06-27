@@ -1,0 +1,32 @@
+# Languages to search for good first issues
+languages:
+  - Python
+  - Go
+
+# GitHub issue labels to search for
+labels:
+  - "good first issue"
+
+# How many issues to rank and include in the digest
+top_n: 10
+
+# How many top-ranked issues get the full deep-dive brief
+deep_dive_n: 5
+
+# Ollama model to use for ranking and deep-dives.
+# mistral:7b-q4_0 fits in 4 GB VRAM (RTX 3050) and stays off RAM.
+# Alternatives: phi3 (2.3 GB, fastest), llama3:8b-q4_0 (4.7 GB, spills into RAM — avoid)
+ollama_model: mistral:7b
+ollama_base_url: http://localhost:11434
+
+# Email delivery via Gmail SMTP
+# Set GMAIL_ADDRESS and GMAIL_APP_PASSWORD as GitHub Actions secrets.
+# Get an app password at: https://myaccount.google.com/apppasswords
+email_to: your.email@gmail.com # recipient address (can be your own Gmail)
+
+# Repo health thresholds — issues from repos below any of these are dropped
+health:
+  min_stars: 100
+  min_forks: 10
+  max_days_since_last_commit: 90 # repos silent for 3+ months are excluded
+  min_merged_prs_last_90d: 3 # must show active merging
