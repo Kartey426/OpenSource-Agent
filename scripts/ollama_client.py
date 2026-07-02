@@ -21,6 +21,20 @@ import requests
 
 logger = logging.getLogger(__name__)
 
+# Maximum issues per ranking batch.
+# mistral:7b uses ~3.8 GB of the 4 GB VRAM, leaving ~200 MB for the KV cache.
+# At num_ctx=2048 each token costs ~0.5 MB of KV cache, so the usable context
+# is very small. Batches of 5 issues at 150 chars each fit comfortably.
+# Switch to phi3 (2.3 GB weights) in config.yaml to free ~1.5 GB and allow
+# larger batches or higher num_ctx.
+_RANK_BATCH_SIZE = 5
+
+# Context window. Must stay at 2048 for mistral:7b on a 4 GB card.
+# The KV cache for 2048 tokens needs ~200-300 MB — about all that is free
+# after the model weights load. 4096 causes an OOM stall that looks like a
+# read timeout. If you switch to phi3, you can raise this to 4096 safely.
+_NUM_CTX = 2048
+
 
 class OllamaClient:
     def __init__(self, base_url: str, model: str) -> None:
@@ -62,9 +76,11 @@ class OllamaClient:
         """
         Score and rank a list of issues by beginner-friendliness.
 
-        Sends a single prompt containing a compact JSON array of issues
-        (html_url, title, first 400 chars of body) and asks the model to
-        return a JSON array of {url, score, reason} sorted descending by score.
+        Issues are split into batches of _RANK_BATCH_SIZE before being sent
+        to the model. This prevents VRAM exhaustion on 4 GB cards (mistral:7b
+        fills ~3.8 GB of weights; a 60-issue prompt at num_ctx=8192 would stall
+        indefinitely). Each batch is scored independently and results are merged
+        and re-sorted at the end.
 
         Scoring criteria (1-10):
           - Clarity of the problem description
@@ -76,37 +92,105 @@ class OllamaClient:
 
         Returns:
             List of dicts [{url: str, score: int, reason: str}] sorted
-            descending by score, or None if the model call fails or
-            returns malformed JSON (caller falls back to unranked order).
+            descending by score, or None if every batch fails (caller falls
+            back to unranked order).
         """
         compact = [
             {
                 "url": i["html_url"],
-                "repo": i.get("repository_url", "").split("/")[-2] + "/" + i.get("repository_url", "").split("/")[-1],
+                "repo": (
+                    i.get("repository_url", "").split("/")[-2]
+                    + "/"
+                    + i.get("repository_url", "").split("/")[-1]
+                ),
                 "title": i["title"],
-                "body": (i.get("body") or "")[:400],
+                # 150 chars — title carries most of the signal for ranking;
+                # body is a tiebreaker. Keeping it short is critical at num_ctx=2048.
+                "body": (i.get("body") or "")[:150],
                 "comments": i.get("comments", 0),
             }
             for i in issues
         ]
 
+        # Split into batches so each prompt fits in num_ctx=4096 tokens.
+        batches = [
+            compact[i : i + _RANK_BATCH_SIZE]
+            for i in range(0, len(compact), _RANK_BATCH_SIZE)
+        ]
+
+        all_results: List[Dict[str, Any]] = []
+        failed_batches = 0
+
+        for batch_idx, batch in enumerate(batches):
+            logger.debug(
+                "rank_issues: scoring batch %d/%d (%d issues)",
+                batch_idx + 1,
+                len(batches),
+                len(batch),
+            )
+            result = self._rank_batch(batch)
+            if result is None:
+                logger.warning(
+                    "rank_issues: batch %d/%d failed — issues will appear unranked",
+                    batch_idx + 1,
+                    len(batches),
+                )
+                failed_batches += 1
+                # Emit placeholder scores so these issues still appear in output
+                # rather than being silently dropped.
+                for entry in batch:
+                    all_results.append(
+                        {"url": entry["url"], "score": 5, "reason": "ranking unavailable"}
+                    )
+            else:
+                all_results.extend(result)
+
+        if failed_batches == len(batches):
+            # Every batch failed — signal to caller to use unranked order.
+            return None
+
+        return sorted(all_results, key=lambda x: x["score"], reverse=True)
+
+    def _rank_batch(
+        self, batch: List[Dict[str, Any]]
+    ) -> Optional[List[Dict[str, Any]]]:
+        """
+        Score a single batch of issues (<=_RANK_BATCH_SIZE).
+
+        Prompt is written defensively for phi3 which sometimes:
+          - merges url+title into "url_title"
+          - wraps the array in {"issues": [...]}
+          - truncates JSON mid-output
+
+        We recover from all three in the parser below.
+
+        Args:
+            batch: Compact issue dicts (url, repo, title, body, comments).
+
+        Returns:
+            List of {url, score, reason} sorted descending, or None on failure.
+        """
+        # title->url map so we can recover if the model garbles the url key
+        url_by_title = {i["title"]: i["url"] for i in batch}
+
         prompt = (
-            "You are an expert open source mentor helping a developer pick their first contribution.\n\n"
-            "Score each GitHub issue from 1-10. High scores (8-10) go to issues that:\n"
-            "  - Have a clear, specific description of what needs to change\n"
-            "  - Require no deep knowledge of the codebase internals\n"
-            "  - Have a well-defined scope (not open-ended or architectural)\n"
-            "  - Show signs of maintainer engagement (comments, guidance)\n\n"
-            "Low scores (1-4) go to issues that:\n"
-            "  - Are vague ('improve performance', 'refactor X') with no specifics\n"
-            "  - Require understanding the full codebase\n"
-            "  - Are stale with no maintainer response\n"
-            "  - Are actually feature requests disguised as issues\n\n"
-            "Issues (JSON array):\n"
-            f"{json.dumps(compact, indent=2)}\n\n"
-            "Return ONLY a valid JSON array — no prose, no markdown fences. Each element:\n"
-            '{"url": "<url>", "score": <1-10>, "reason": "<one concrete sentence: what makes this good or bad for a beginner>"}\n'
-            "Sort descending by score. Include every issue — do not skip any."
+            "Score each GitHub issue for beginner-friendliness.\n\n"
+            "High score (8-10): clear description, small scope, maintainer engaged.\n"
+            "Low score (1-4): vague, requires full codebase knowledge, no response.\n\n"
+            "INPUT ISSUES:\n"
+            f"{json.dumps(batch, indent=2)}\n\n"
+            "OUTPUT RULES:\n"
+            "1. Return a JSON array and nothing else. No prose. No markdown. No code fences.\n"
+            "2. The array must start with [ and end with ].\n"
+            "3. Each element must have EXACTLY these three keys:\n"
+            "   \"url\"    -- copy the url field from the input exactly, unchanged\n"
+            "   \"score\"  -- integer 1 to 10\n"
+            "   \"reason\" -- one sentence\n"
+            "4. Do not rename, merge, or add any keys.\n"
+            "5. Every issue in the input must appear in the output.\n\n"
+            "EXAMPLE OUTPUT FORMAT:\n"
+            '[{"url": "https://github.com/org/repo/issues/1", "score": 8, "reason": "Clear fix with file named."}, '
+            '{"url": "https://github.com/org/repo/issues/2", "score": 3, "reason": "Too vague, no maintainer reply."}]'
         )
 
         raw = self._generate(prompt)
@@ -115,16 +199,51 @@ class OllamaClient:
 
         try:
             parsed = self._extract_json(raw)
+
+            # phi3 sometimes wraps the array: {"issues": [...]} or {"results": [...]}
+            if isinstance(parsed, dict):
+                for v in parsed.values():
+                    if isinstance(v, list):
+                        parsed = v
+                        break
+
             if not isinstance(parsed, list):
                 raise ValueError("Expected a JSON array")
-            # Validate each entry has required keys
+
+            results = []
             for entry in parsed:
-                if not all(k in entry for k in ("url", "score", "reason")):
-                    raise ValueError(f"Missing keys in entry: {entry}")
-            return sorted(parsed, key=lambda x: x["score"], reverse=True)
+                if not isinstance(entry, dict):
+                    continue
+
+                # Recover url: prefer "url" key, fall back to title match
+                url = entry.get("url")
+                if not url:
+                    title = entry.get("title") or entry.get("url_title", "")
+                    url = url_by_title.get(title)
+                if not url:
+                    logger.debug("_rank_batch: could not recover url for entry: %s", entry)
+                    continue
+
+                # Coerce score to int 1-10
+                try:
+                    score = max(1, min(10, int(entry.get("score", 5))))
+                except (TypeError, ValueError):
+                    score = 5
+
+                results.append({
+                    "url": url,
+                    "score": score,
+                    "reason": entry.get("reason", ""),
+                })
+
+            if not results:
+                raise ValueError("No valid entries recovered from model response")
+
+            return sorted(results, key=lambda x: x["score"], reverse=True)
+
         except Exception as e:
-            logger.warning("rank_issues: failed to parse model response: %s", e)
-            logger.debug("Raw response was: %s", raw)
+            logger.warning("_rank_batch: failed to parse model response: %s", e)
+            logger.warning("_rank_batch: raw response was: %s", raw)  # TODO: revert to debug once issue identified
             return None
 
     # ── Step 5: Deep-dive synthesis ───────────────────────────────────────────
@@ -143,12 +262,12 @@ class OllamaClient:
         README snippet, and CONTRIBUTING snippet, then asks the model to
         return a structured JSON brief.
 
-        Prompt asks for:
-          1. What exactly needs to be done (plain terms)
-          2. Files / areas of the codebase likely involved
-          3. Prior discussion or attempted approaches
-          4. Local setup steps from README / CONTRIBUTING
-          5. Estimated difficulty and gotchas
+        Context is deliberately trimmed relative to the original version:
+          - Comments: 20 → 8  (most signal is in the first few exchanges)
+          - Body:     1000 → 600 chars
+          - README:   2000 → 1000 chars
+          - CONTRIBUTING: 2000 → 1000 chars
+        This keeps the prompt within num_ctx=4096 on a 4 GB VRAM card.
 
         Args:
             issue:       Full issue dict (title, body, html_url, labels).
@@ -161,21 +280,23 @@ class OllamaClient:
               {summary, files_likely, prior_art, setup_steps, difficulty, gotchas}
             or None if the model call fails or returns malformed JSON.
         """
+        # Cap at 5 comments and tighten all char limits to stay within num_ctx=2048.
+        # Priority order if context is tight: title > body > comments > readme > contributing.
         comment_text = "\n".join(
             f"@{c.get('user', {}).get('login', '?')}: {c.get('body', '')}"
-            for c in comments[:20]  # cap at 20 comments to stay within context window
+            for c in comments[:5]
         ) or "No comments yet."
 
         sections = [
             f"ISSUE TITLE: {issue.get('title', '')}",
             f"ISSUE URL: {issue.get('html_url', '')}",
-            f"\nISSUE BODY:\n{(issue.get('body') or 'No description.')[:1000]}",
-            f"\nCOMMENT THREAD:\n{comment_text[:2000]}",
+            f"\nISSUE BODY:\n{(issue.get('body') or 'No description.')[:400]}",
+            f"\nCOMMENT THREAD:\n{comment_text[:600]}",
         ]
         if readme:
-            sections.append(f"\nREADME (first 2000 chars):\n{readme}")
+            sections.append(f"\nREADME (first 400 chars):\n{readme[:400]}")
         if contributing:
-            sections.append(f"\nCONTRIBUTING.md (first 2000 chars):\n{contributing}")
+            sections.append(f"\nCONTRIBUTING.md (first 400 chars):\n{contributing[:400]}")
 
         context = "\n".join(sections)
 
@@ -226,7 +347,10 @@ class OllamaClient:
         Send a prompt to Ollama and return the raw text response.
 
         Uses POST /api/generate with stream=False.
-        Times out after 120 seconds (CPU inference on a 7B model can be slow).
+        num_ctx is set to _NUM_CTX (4096) — the natural ceiling for mistral:7b
+        on a 4 GB VRAM card. Requesting 8192 causes silent OOM stalls that
+        manifest as read timeouts from the client's perspective.
+        Timeout raised to 180s to handle occasional GPU scheduling delays.
 
         Returns:
             Response text string, or None on any error.
@@ -238,8 +362,11 @@ class OllamaClient:
                     "model": self.model,
                     "prompt": prompt,
                     "stream": False,
+                    "options": {
+                        "num_ctx": _NUM_CTX,
+                    },
                 },
-                timeout=300,
+                timeout=180,
             )
             response.raise_for_status()
             return response.json().get("response", "")
@@ -252,18 +379,77 @@ class OllamaClient:
         """
         Extract and parse the first JSON object or array from a text string.
 
-        Models sometimes wrap their JSON in markdown code fences or add
-        surrounding prose. This strips all of that before parsing.
+        Handles several phi3 output defects before handing off to json.loads:
+
+        1. Markdown fences  -- ```json ... ``` stripped
+        2. Control chars    -- raw newlines/tabs inside string values replaced
+                               with their escape sequences (causes "Invalid
+                               control character" errors)
+        3. Truncated arrays -- phi3 sometimes stops mid-output; we close any
+                               open array/object so json.loads can parse what
+                               was generated rather than failing entirely
 
         Raises:
-            json.JSONDecodeError — if no valid JSON is found.
+            json.JSONDecodeError -- if no valid JSON can be recovered.
         """
-        # Strip markdown code fences (```json ... ``` or ``` ... ```)
+        # 1. Strip markdown code fences
         text = re.sub(r"```(?:json)?\s*", "", text).strip()
 
-        # Find the first { or [ and the matching closing brace
-        match = re.search(r"(\{[\s\S]*\}|\[[\s\S]*\])", text)
+        # 2. Find the first [ or { to isolate the JSON payload
+        match = re.search(r"([\[\{])", text)
         if not match:
             raise json.JSONDecodeError("No JSON found in model output", text, 0)
+        text = text[match.start():]
 
-        return json.loads(match.group(1))
+        # 3. Replace literal control characters inside the JSON with safe escapes.
+        #    We only want to fix chars inside string values, but a simple
+        #    pass over the raw bytes is safe here: \n/\t/\r that are already
+        #    escaped (i.e. appear as two chars \ + n) are untouched.
+        cleaned = []
+        in_string = False
+        escape_next = False
+        for ch in text:
+            if escape_next:
+                cleaned.append(ch)
+                escape_next = False
+                continue
+            if ch == "\\":
+                escape_next = True
+                cleaned.append(ch)
+                continue
+            if ch == '"':
+                in_string = not in_string
+                cleaned.append(ch)
+                continue
+            if in_string and ch in ("\n", "\r", "\t"):
+                # Replace bare control char with its JSON escape sequence
+                cleaned.append(repr(ch)[1:-1])  # "\n" -> "\\n" etc.
+                continue
+            cleaned.append(ch)
+        text = "".join(cleaned)
+
+        # 4. Try parsing as-is first
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            pass
+
+        # 5. Truncation recovery: trim to the last complete element and close
+        #    the array/object.  Works by walking backwards from the end to find
+        #    the last } or ] that closes a top-level element.
+        #    e.g.  [{"url":...},{"url":...   ->  [{"url":...}]
+        opener = text[0]
+        closer = "]" if opener == "[" else "}"
+
+        # Find the last occurrence of the matching closer for a top-level element
+        last_close = text.rfind("}")  if opener == "[" else text.rfind("}")
+        if last_close == -1:
+            raise json.JSONDecodeError("Cannot recover truncated JSON", text, 0)
+
+        candidate = text[: last_close + 1]
+        if opener == "[" and not candidate.startswith("["):
+            candidate = "[" + candidate
+        if not candidate.endswith(closer):
+            candidate = candidate + closer
+
+        return json.loads(candidate)

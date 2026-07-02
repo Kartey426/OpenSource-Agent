@@ -95,7 +95,7 @@ This is the **recipient** address. It can be your Gmail or any other inbox.
 2. Pull the model once:
 
 ```powershell
-ollama pull mistral:7b-q4_0
+ollama pull mistral:7b
 ```
 
 This downloads ~4 GB to `~/.ollama/models` and is reused on every subsequent run.
@@ -109,7 +109,6 @@ Run once to set persistent Windows environment variables that prevent VRAM/RAM s
 ```
 
 Then restart your terminal. This sets:
-
 - `OLLAMA_KEEP_ALIVE=0` — unloads model immediately after use
 - `OLLAMA_MAX_LOADED_MODELS=1` — never loads more than one model at a time
 - `OLLAMA_GPU_LAYERS=99` — pushes all layers to your RTX 3050 GPU
@@ -124,7 +123,6 @@ Then restart your terminal. This sets:
 ```
 
 Output:
-
 - Email sent to `email_to` (if Gmail is configured)
 - `digest.log` appended (always, as permanent history)
 - `seen_issues.json` updated (so the same issues are never shown again)
@@ -142,7 +140,7 @@ Output:
 □ GMAIL_ADDRESS set in PowerShell profile
 □ GMAIL_APP_PASSWORD set in PowerShell profile
 □ config.yaml — email_to set to your address
-□ Ollama installed + mistral:7b-q4_0 pulled
+□ Ollama installed + mistral:7b pulled
 □ Set-OllamaEnv.ps1 run once
 □ Run-Agent.ps1 once to verify everything works
 ```

@@ -118,19 +118,24 @@ def rank_with_ollama(
     Returns:
         Issues sorted descending by score. Original order preserved on failure.
     """
-    rankings = ollama.rank_issues(issues)
-    if rankings is None:
+    # Run twice and average scores — LLM rankings are noisy; averaging
+    # two passes smooths out 1-2 point swings on borderline issues.
+    all_rankings = []
+    for attempt in range(2):
+        result = ollama.rank_issues(issues)
+        if result is not None:
+            all_rankings.append({r["url"]: r for r in result})
+
+    if not all_rankings:
         logger.warning("Ollama ranking failed — using unranked order")
         return issues
 
-    # Build a lookup from url → {score, reason}
-    rank_map = {r["url"]: r for r in rankings}
-
-    # Merge score/reason back into each issue dict
+    # Average scores across successful runs; keep reason from first run
     for issue in issues:
-        match = rank_map.get(issue["html_url"], {})
-        issue["score"]  = match.get("score", 0)
-        issue["reason"] = match.get("reason", "")
+        url = issue["html_url"]
+        scores = [rm[url]["score"] for rm in all_rankings if url in rm]
+        issue["score"]  = round(sum(scores) / len(scores)) if scores else 0
+        issue["reason"] = all_rankings[0].get(url, {}).get("reason", "")
 
     return sorted(issues, key=lambda i: i.get("score", 0), reverse=True)
 
@@ -220,10 +225,25 @@ def health_filter(
             health_cache[key] = entry
 
         # Apply hard thresholds
-        if entry["stars"]      < h.min_stars:                 continue
-        if entry["forks"]      < h.min_forks:                 continue
-        if entry["days_since"] > h.max_days_since_last_commit: continue
-        if entry["merged_prs"] < h.min_merged_prs_last_90d:   continue
+        # if entry["stars"]      < h.min_stars:                 continue
+        # if entry["forks"]      < h.min_forks:                 continue
+        # if entry["days_since"] > h.max_days_since_last_commit: continue
+        # if entry["merged_prs"] < h.min_merged_prs_last_90d:   continue
+        # Apply hard thresholds — log the first failing reason per repo
+        if entry["stars"] < h.min_stars:
+            logger.info("health_filter: DROP %s — stars %d < %d", key, entry["stars"], h.min_stars)
+            continue
+        if entry["forks"] < h.min_forks:
+            logger.info("health_filter: DROP %s — forks %d < %d", key, entry["forks"], h.min_forks)
+            continue
+        if entry["days_since"] > h.max_days_since_last_commit:
+            logger.info("health_filter: DROP %s — last commit %d days ago > %d", key, entry["days_since"], h.max_days_since_last_commit)
+            continue
+        if entry["merged_prs"] < h.min_merged_prs_last_90d:
+            logger.info("health_filter: DROP %s — merged PRs %d < %d", key, entry["merged_prs"], h.min_merged_prs_last_90d)
+            continue
+        logger.info("health_filter: PASS %s — stars=%d forks=%d days=%d prs=%d score=%.0f",
+                    key, entry["stars"], entry["forks"], entry["days_since"], entry["merged_prs"], entry["score"])
 
         issue["health_score"] = entry["score"]
         issue["_repo"]        = entry.get("_raw", {})

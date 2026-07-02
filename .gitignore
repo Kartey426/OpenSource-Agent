@@ -38,5 +38,5 @@ repo_health_cache.json
 
 # Test output
 *.log.local
-
-
+test.py
+scripts/golden_set.json

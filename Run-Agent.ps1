@@ -1,7 +1,7 @@
-﻿# Run-Agent.ps1
+# Run-Agent.ps1
 # Run the OSS digest agent on demand.
 # State (seen_issues.json, repo_health_cache.json, digest.log) is written
-# to the repo root automatically — no git commit needed.
+# to the repo root automatically - no git commit needed.
 #
 # Usage (from repo root):
 #   .\Run-Agent.ps1
@@ -13,7 +13,7 @@ $venv = Join-Path $PSScriptRoot ".venv\Scripts\Activate.ps1"
 if (Test-Path $venv) {
     . $venv
 } else {
-    Write-Warning ".venv not found — run: py -3.14 -m venv .venv && pip install -r requirements.txt"
+    Write-Warning ".venv not found - run: py -3.14 -m venv .venv; pip install -r requirements.txt"
     exit 1
 }
 
@@ -28,4 +28,3 @@ if (-not $running) {
 # Run
 Write-Host "Running OSS Agent..."
 python scripts/agent.py
-

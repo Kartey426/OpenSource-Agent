@@ -1,14 +1,14 @@
 # OSS Issue Agent — Architecture
 
-> A zero-cost daily pipeline that finds, ranks, health-checks repos, deep-dives into top issues, and emails you a digest.
-> Runs on a **self-hosted GitHub Actions runner** on your own machine with a **local Ollama model** on your GPU.
+> A zero-cost on-demand pipeline that finds, ranks, health-checks repos, deep-dives into top issues, and emails you a digest.
+> Runs locally via `Run-Agent.ps1` with a **local Ollama model** on your GPU.
 
 ---
 
 ## High-level flow
 
 ```
-GitHub Actions (workflow_dispatch or cron)
+Run-Agent.ps1 (on demand)
         │
         ▼
 ┌─────────────────────┐      config.yaml
@@ -25,7 +25,7 @@ GitHub Actions (workflow_dispatch or cron)
          │
          ▼
 ┌─────────────────────┐      Ollama (local on your GPU)
-│  3. Rank with LLM   │─►─── mistral:7b-q4_0 / phi3 / …
+│  3. Rank with LLM   │─►─── mistral:7b / phi3 / …
 │  score + explain    │      ~$0 / year
 └────────┬────────────┘
          │
@@ -58,16 +58,11 @@ GitHub Actions (workflow_dispatch or cron)
 
 ## Components
 
-### Trigger — GitHub Actions
+### Trigger — `Run-Agent.ps1`
 
-| Field | Value |
-|---|---|
-| Trigger | `workflow_dispatch` (manual) |
-| Schedule | Uncomment cron in `digest.yml` for automatic daily runs |
-| Runner | **Self-hosted** (your laptop with RTX 3050 / 8 GB RAM) |
-| Manual trigger | Supported via Actions tab → Run workflow |
-
-The runner is a Windows service installed on your machine. It picks up queued jobs whenever your laptop is on. No cloud infrastructure to maintain.
+The pipeline is triggered **on demand** by running `.\Run-Agent.ps1` from the repo root.
+There is no scheduler — run it whenever you want a digest. To automate it, point
+Windows Task Scheduler at `Run-Agent.ps1` (see [USAGE.md](USAGE.md)).
 
 ---
 
@@ -87,7 +82,8 @@ labels:
 
 top_n: 10
 deep_dive_n: 5          # how many top-ranked issues get the full deep-dive
-ollama_model: mistral   # swap for llama3, phi3, gemma2, qwen2, codellama …
+ollama_model: mistral:7b
+ollama_base_url: http://localhost:11434
 
 # Repo health thresholds — issues from repos below these are dropped
 health:
@@ -144,7 +140,12 @@ The store grows by at most `languages × 20` entries per day and stays small in 
 
 #### How ranking works
 
-A single prompt is sent with a compact JSON array of all new issues (url + repo + title + first 400 chars of body + comment count). The model returns a JSON array of `{url, score, reason}` objects sorted descending by score.
+The ranker runs **twice** on the same batch and averages the scores. LLM rankings have
+1–2 point of noise on borderline issues — averaging two passes stabilises the order
+without significantly increasing runtime (GPU inference is fast).
+
+Each pass sends a compact JSON payload (url + repo + title + first 400 chars of body + comment count)
+and receives `{url, score, reason}` sorted descending.
 
 ```
 Score criteria (1-10, high = good first issue):
@@ -163,7 +164,7 @@ If Ollama fails (model not pulled, timeout, malformed JSON) the agent falls back
 | Model | VRAM | Pull command | Notes |
 |---|---|---|---|
 | `phi3` | 2.3 GB | `ollama pull phi3` | Fastest; good for weak GPUs |
-| `mistral:7b-q4_0` | 3.8 GB | `ollama pull mistral:7b-q4_0` | Best quality at 4 GB VRAM |
+| `mistral:7b` | ~4 GB | `ollama pull mistral:7b` | Good default |
 | `llama3:8b-q4_0` | 4.7 GB | `ollama pull llama3:8b-q4_0` | Spills to RAM — avoid on 4 GB |
 
 ---
@@ -297,21 +298,17 @@ Email uses Python's built-in `smtplib` — no extra dependencies.
 
 ---
 
-### Step 7 — Commit and Persist
+### Step 7 — Persist State
 
-```yaml
-- name: Commit seen_issues.json
-  run: |
-    git add seen_issues.json digest.log repo_health_cache.json
-    git commit -m "chore: update dedup store [skip ci]"
-    git push
-```
+**Script:** `scripts/agent.py` → `persist()`
 
-The `[skip ci]` trailer prevents the commit from re-triggering the workflow. Three files are committed atomically:
+After the digest is sent, three files are written to disk:
 
-- `seen_issues.json` — dedup store so issues are never repeated
-- `digest.log` — full append-only history of every digest sent
-- `repo_health_cache.json` — repo health scores cached across runs (avoids re-fetching the same repos daily)
+- `seen_issues.json` — updated with every URL fetched this run (not just top-N), so the same issue never appears again
+- `repo_health_cache.json` — updated health scores; entries expire after 1 day and are re-fetched next run
+- `digest.log` — the formatted digest is appended with a timestamp header (always, even if email fails)
+
+All three files are gitignored — they live locally and persist between runs automatically.
 
 ---
 
@@ -320,14 +317,14 @@ The `[skip ci]` trailer prevents the commit from re-triggering the workflow. Thr
 See **[SETUP.md](SETUP.md)** for detailed step-by-step instructions.
 
 ```
-□ Fork / create a new GitHub repo
-□ Edit config.yaml (languages, model, email_to)
-□ Install Ollama + pull mistral:7b-q4_0
-□ Run setup\Set-OllamaEnv.ps1 (memory limits)
-□ Create Gmail App Password → add GMAIL_ADDRESS + GMAIL_APP_PASSWORD to repo secrets
-□ Run setup\Install-Runner.ps1 to install self-hosted Actions runner
-□ Verify runner shows Idle in GitHub → Settings → Actions → Runners
-□ Trigger workflow manually once to verify
+□ Python venv created: py -3.14 -m venv .venv && pip install -r requirements.txt
+□ GITHUB_TOKEN set in PowerShell profile
+□ Gmail App Password created
+□ GMAIL_ADDRESS + GMAIL_APP_PASSWORD set in PowerShell profile
+□ config.yaml — email_to and languages configured
+□ Ollama installed + mistral:7b pulled
+□ setup\Set-OllamaEnv.ps1 run once (memory limits)
+□ .\Run-Agent.ps1 run once to verify end-to-end
 ```
 
 ---
@@ -336,10 +333,7 @@ See **[SETUP.md](SETUP.md)** for detailed step-by-step instructions.
 
 | Component | Cost |
 |---|---|
-| GitHub Actions (public repo) | Free (unlimited minutes) |
-| GitHub Actions (private repo) | Free up to 2 000 min/month; job takes ~3-6 min on GPU |
-| GitHub Issues API | Free with token (5 000 req/hr) |
-| GitHub Repo / PR / Contents API | Free with token; ~50-70 calls per run |
+| GitHub API | Free with token (5 000 req/hr) |
 | Ollama model inference | **$0** (runs on your RTX 3050 GPU) |
 | Gmail delivery | Free (Gmail free tier) |
 | **Total** | **$0 / year** |
@@ -352,7 +346,7 @@ See **[SETUP.md](SETUP.md)** for detailed step-by-step instructions.
 .
 ├── .github/
 │   └── workflows/
-│       └── digest.yml             # Actions workflow (self-hosted runner, manual trigger, Ollama, commit)
+│       └── digest.yml             # Legacy Actions workflow (unused — kept for reference)
 ├── scripts/
 │   ├── agent.py               # Orchestrator: wires all 7 steps together
 │   ├── config.py              # Loads config.yaml + env vars into AppConfig dataclass
@@ -360,15 +354,20 @@ See **[SETUP.md](SETUP.md)** for detailed step-by-step instructions.
 │   ├── ollama_client.py       # Ranking prompt + deep-dive synthesis prompt
 │   ├── notifier.py            # Format digest, send email, append to digest.log
 │   ├── state.py               # Read/write seen_issues.json + repo_health_cache.json
-│   └── test_github_client.py  # Manual smoke test for GitHubClient
+│   ├── test_github_client.py  # Manual smoke test for GitHubClient
+│   ├── eval_ranker.py         # Diagnostic: tier separation, spread, consistency
+│   ├── test_ranker_sanity.py  # pytest: does obvious good issue beat obvious bad?
+│   └── golden_set.json        # Manually labelled issues for eval_ranker.py
 ├── setup/
-│   ├── Install-Runner.ps1     # One-time: installs self-hosted Actions runner as Windows service
+│   ├── Install-Runner.ps1     # Legacy: installs self-hosted Actions runner (unused)
 │   └── Set-OllamaEnv.ps1      # One-time: sets Ollama memory/GPU env vars persistently
-├── config.yaml                # Your profile settings (languages, model, email, health thresholds)
-├── seen_issues.json           # Dedup store – auto-updated by the workflow
-├── repo_health_cache.json     # Cached health scores – avoids redundant API calls
-├── digest.log                 # Append-only digest history
+├── Run-Agent.ps1              # Entry point: activate venv, start Ollama, run agent
+├── config.yaml                # Your settings (languages, model, email, health thresholds)
 ├── requirements.txt           # Python dependencies (requests, pyyaml)
-├── SETUP.md                   # Step-by-step setup instructions
+├── seen_issues.json           # Dedup store (gitignored — local only)
+├── repo_health_cache.json     # Cached health scores (gitignored — local only)
+├── digest.log                 # Append-only digest history (gitignored — local only)
+├── SETUP.md                   # First-time setup instructions
+├── USAGE.md                   # Day-to-day usage, tuning, testing
 └── ARCHITECTURE.md            # This document
 ```
